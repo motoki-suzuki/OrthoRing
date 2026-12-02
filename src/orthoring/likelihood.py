@@ -462,10 +462,10 @@ class Likelihood(bilby.Likelihood):
             )
 
         theta_ranges = {
-            0: (0, 2 * np.pi),
-            1: (0, np.pi),
-            2: (0, np.pi),
-            3: (0, 2 * np.pi),
+            0: (0, 2 * np.pi, "periodic"),
+            1: (0, np.pi, "reflective"),
+            2: (0, np.pi, "reflective"),
+            3: (0, 2 * np.pi, "periodic"),
         }
 
         for key in self.parameters.keys():
@@ -481,14 +481,14 @@ class Likelihood(bilby.Likelihood):
                 )
             elif key.startswith("theta"):
                 theta_idx = int(key[5])
-                mode_label  = key[7:]
-                minimum, maximum = theta_ranges[theta_idx]
+                mode_label = key[7:]
+                minimum, maximum, boundary = theta_ranges[theta_idx]
                 priors[key] = bilby.core.prior.Uniform(
                     minimum,
                     maximum,
                     key,
                     latex_label=f"$\\theta_{{{theta_idx},{mode_label}}}$",
-                    boundary="periodic",
+                    boundary=boundary,
                 )
             else:
                 raise ValueError(f"No prior rule defined for {key}")
@@ -860,6 +860,113 @@ class Likelihood(bilby.Likelihood):
         if save:
             result.save_to_file()
         return result
+
+    def reweight_to_nonorthogonal_prior(
+        self,
+        result,
+        amp_min,
+        amp_max,
+        n_resample=None,
+        seed=None,
+        save=True,
+    ):
+        """
+        Reweight the posterior samples of the orthonormal (marginalized)
+        analysis to the amplitude prior of the nonorthogonal analysis.
+
+        The two analyses share the likelihood and the prior on the
+        frequencies and damping rates; they differ only in the amplitude
+        prior. The orthonormal analysis is uniform in the orthonormal-mode
+        amplitudes A~_n (uniform directions), the nonorthogonal analysis is
+        uniform in A_n on [amp_min, amp_max] (uniform directions). With
+        c = U c~ the importance weight of a sample is the ratio of the two
+        prior densities expressed in the same coordinates c,
+
+            w = prod_n (A~_n / A_n)^(D-1) * 1[amp_min < A_n < amp_max]
+                / |det U^{-1}(f, g)|,
+
+        where |det U^{-1}| = sqrt(det K) is the Jacobian of c -> c~ and
+        K is the Gram matrix of the whitened templates. A uniform prior on
+        an amplitude with uniform direction on S^{D-1} has density
+        proportional to 1/A^{D-1} in Cartesian coefficients, which gives the
+        exponent D-1.
+
+        Requires the columns ``ortho_coeff_{j}_{label}`` produced by
+        ``run_sampler(..., resample_coefficients=True)``. Adds the columns
+        ``coeff_{j}_{label}``, ``amp_{label}`` (if absent),
+        ``log_weight_nonorth`` and ``weight_nonorth`` to ``result.posterior``.
+
+        Returns
+        -------
+        result : bilby result with the new columns
+        ess : float, effective sample size sum(w)^2 / sum(w^2)
+        resampled : pandas.DataFrame or None
+            Equally weighted resample of size ``n_resample`` drawn with the
+            weights (None if ``n_resample`` is None).
+        """
+        rng = np.random.default_rng(seed)
+        labels = self.mode_labels
+        ortho_cols = [f"ortho_coeff_{j}_{label}" for label in labels for j in range(self.D)]
+        missing = [c for c in ortho_cols if c not in result.posterior.columns]
+        if missing:
+            raise ValueError(
+                "Orthonormal coefficient samples are required; run "
+                "run_sampler(..., resample_coefficients=True) first. "
+                f"Missing columns: {missing}"
+            )
+        ortho_coeff = result.posterior[ortho_cols].to_numpy()
+        f_samples = result.posterior[[f"f_{label}" for label in labels]].to_numpy()
+        g_samples = result.posterior[[f"g_{label}" for label in labels]].to_numpy()
+        n = len(ortho_coeff)
+
+        coeff = np.zeros_like(ortho_coeff)
+        log_weight = np.zeros(n)
+        for i in tqdm(range(n), desc="Reweighting to the nonorthogonal prior"):
+            U_matrix, U_inv_matrix = self.get_U_matrix(f_samples[i], g_samples[i])
+            coeff[i] = U_matrix @ ortho_coeff[i]
+            _, log_det_U_inv = np.linalg.slogdet(U_inv_matrix)
+            lw = -log_det_U_inv
+            for mode in range(self.n_modes):
+                sl = slice(mode * self.D, (mode + 1) * self.D)
+                A_tilde = np.linalg.norm(ortho_coeff[i, sl])
+                A = np.linalg.norm(coeff[i, sl])
+                if not (amp_min < A < amp_max):
+                    lw = -np.inf
+                    break
+                lw += (self.D - 1) * (np.log(A_tilde) - np.log(A))
+            log_weight[i] = lw
+
+        finite = np.isfinite(log_weight)
+        if not finite.any():
+            raise RuntimeError("All weights vanish: no sample lies inside [amp_min, amp_max].")
+        weight = np.zeros(n)
+        weight[finite] = np.exp(log_weight[finite] - log_weight[finite].max())
+        weight /= weight.sum()
+        ess = 1.0 / np.sum(weight**2)
+
+        for mode, label in enumerate(labels):
+            sl = slice(mode * self.D, (mode + 1) * self.D)
+            if f"amp_{label}" not in result.posterior.columns:
+                result.posterior[f"amp_{label}"] = np.linalg.norm(coeff[:, sl], axis=1)
+            for j in range(self.D):
+                col = f"coeff_{j}_{label}"
+                if col not in result.posterior.columns:
+                    result.posterior[col] = coeff[:, mode * self.D + j]
+        result.posterior["log_weight_nonorth"] = log_weight
+        result.posterior["weight_nonorth"] = weight
+        print(
+            f"Reweighting to the nonorthogonal prior: effective sample size "
+            f"{ess:.0f} of {n} ({100 * ess / n:.1f}%), "
+            f"{(~finite).sum()} samples outside [amp_min, amp_max]."
+        )
+
+        resampled = None
+        if n_resample is not None:
+            idx = rng.choice(n, size=n_resample, replace=True, p=weight)
+            resampled = result.posterior.iloc[idx].reset_index(drop=True)
+        if save:
+            result.save_to_file()
+        return result, ess, resampled
 
     def get_frequency_samples(self, result):
         fs_samples = []
